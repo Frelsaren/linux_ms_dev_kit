@@ -221,6 +221,9 @@ struct qcom_swrm_ctrl {
 	u32 slave_status;
 	u32 wr_fifo_depth;
 	bool clock_stop_not_supported;
+	struct work_struct enum_recover_work;
+	unsigned long enum_recover_last;
+	int enum_recover_count;
 };
 
 struct qcom_swrm_data {
@@ -826,6 +829,12 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				break;
 			case SWRM_INTERRUPT_STATUS_EXT_CLK_STOP_WAKEUP:
 				break;
+			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED:
+				dev_warn_ratelimited(ctrl->dev,
+						     "%s: SWR auto enumeration failed, resetting bus\n",
+						     __func__);
+				schedule_work(&ctrl->enum_recover_work);
+				break;
 			case SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED:
 				ctrl->reg_read(ctrl,
 					       ctrl->reg_layout[SWRM_REG_CMD_FIFO_STATUS],
@@ -955,6 +964,62 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 		ctrl->wr_fifo_depth = FIELD_GET(SWRM_COMP_PARAMS_WR_FIFO_DEPTH, val);
 
 	return 0;
+}
+
+#define SWRM_ENUM_RECOVER_MAX		3
+#define SWRM_ENUM_RECOVER_WINDOW	(10 * HZ)
+
+/*
+ * The hardware does not retry auto enumeration once it has failed, e.g.
+ * after a bus clash while restarting the clock. The peripherals then stay
+ * unattached and every command times out until the controller is reset,
+ * so do a full soft reset and let auto enumeration run again.
+ */
+static void qcom_swrm_enum_recover_work(struct work_struct *work)
+{
+	struct qcom_swrm_ctrl *ctrl = container_of(work, struct qcom_swrm_ctrl,
+						   enum_recover_work);
+	struct sdw_bus_params *params = &ctrl->bus.params;
+	u32 val;
+
+	if (time_before(jiffies, ctrl->enum_recover_last + SWRM_ENUM_RECOVER_WINDOW))
+		ctrl->enum_recover_count++;
+	else
+		ctrl->enum_recover_count = 1;
+	ctrl->enum_recover_last = jiffies;
+
+	if (ctrl->enum_recover_count > SWRM_ENUM_RECOVER_MAX) {
+		dev_err_ratelimited(ctrl->dev,
+				    "auto enumeration keeps failing, giving up\n");
+		return;
+	}
+
+	if (pm_runtime_resume_and_get(ctrl->dev) < 0)
+		return;
+
+	reinit_completion(&ctrl->enumeration);
+	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+	usleep_range(100, 105);
+
+	qcom_swrm_init(ctrl);
+
+	ctrl->reg_read(ctrl, SWRM_MCP_STATUS, &val);
+	params->curr_bank = val & SWRM_MCP_STATUS_BANK_NUM_MASK;
+	params->next_bank = !params->curr_bank;
+
+	usleep_range(100, 105);
+	if (!swrm_wait_for_frame_gen_enabled(ctrl))
+		dev_err(ctrl->dev, "link failed to connect\n");
+
+	if (!wait_for_completion_timeout(&ctrl->enumeration,
+					 msecs_to_jiffies(TIMEOUT_MS)))
+		dev_warn(ctrl->dev, "re-enumeration timed out\n");
+
+	qcom_swrm_get_device_status(ctrl);
+	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+
+	pm_runtime_mark_last_busy(ctrl->dev);
+	pm_runtime_put_autosuspend(ctrl->dev);
 }
 
 static int qcom_swrm_read_prop(struct sdw_bus *bus)
@@ -1612,6 +1677,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	mutex_init(&ctrl->port_lock);
 	init_completion(&ctrl->broadcast);
 	init_completion(&ctrl->enumeration);
+	INIT_WORK(&ctrl->enum_recover_work, qcom_swrm_enum_recover_work);
 
 	ctrl->bus.ops = &qcom_swrm_ops;
 	ctrl->bus.port_ops = &qcom_swrm_port_ops;
@@ -1706,6 +1772,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 err_master_add:
 	sdw_bus_master_delete(&ctrl->bus);
 err_clk:
+	cancel_work_sync(&ctrl->enum_recover_work);
 	clk_disable_unprepare(ctrl->hclk);
 err_init:
 	return ret;
@@ -1715,6 +1782,7 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
 
+	cancel_work_sync(&ctrl->enum_recover_work);
 	sdw_bus_master_delete(&ctrl->bus);
 	clk_disable_unprepare(ctrl->hclk);
 }
