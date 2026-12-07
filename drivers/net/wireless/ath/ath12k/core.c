@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/ctype.h>
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -205,8 +206,9 @@ EXPORT_SYMBOL(ath12k_core_resume_early);
 
 int ath12k_core_resume(struct ath12k_base *ab)
 {
+	struct ath12k *ar;
 	long time_left;
-	int ret;
+	int ret, i;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
@@ -217,6 +219,33 @@ int ath12k_core_resume(struct ath12k_base *ab)
 	if (time_left == 0) {
 		ath12k_warn(ab, "timeout while waiting for restart complete");
 		return -ETIMEDOUT;
+	}
+
+	/* The firmware was power cycled and starts with its default
+	 * regulatory domain again, restore the current country.
+	 */
+	for (i = 0; i < ab->num_radios; i++) {
+		struct wmi_set_current_country_arg arg = {};
+
+		ar = ab->pdevs[i].ar;
+		if (!ar || !ab->hw_params->current_cc_support)
+			continue;
+
+		if (ar->last_alpha2[0] && ar->last_alpha2[1])
+			memcpy(ar->alpha2, ar->last_alpha2, 2);
+		if (!ar->alpha2[0] || !ar->alpha2[1])
+			continue;
+
+		memcpy(&arg.alpha2, ar->alpha2, 2);
+		reinit_completion(&ar->regd_update_completed);
+		ret = ath12k_wmi_send_set_current_country_cmd(ar, &arg);
+		if (ret)
+			ath12k_warn(ab, "failed to set country code during resume: %d\n",
+				    ret);
+		else
+			ath12k_dbg(ab, ATH12K_DBG_REG,
+				   "restored country %c%c on resume\n",
+				   ar->alpha2[0], ar->alpha2[1]);
 	}
 
 	return 0;
@@ -1558,6 +1587,8 @@ static void ath12k_update_11d(struct work_struct *work)
 		ar = pdev->ar;
 
 		memcpy(&ar->alpha2, &arg.alpha2, 2);
+		if (isalpha(arg.alpha2[0]) && isalpha(arg.alpha2[1]))
+			memcpy(ar->last_alpha2, arg.alpha2, 2);
 
 		reinit_completion(&ar->regd_update_completed);
 
