@@ -748,6 +748,8 @@ struct ath12k {
 	struct completion completed_11d_scan;
 	enum ath12k_11d_state state_11d;
 	u8 alpha2[REG_ALPHA2_LEN];
+	/* last real (non-world) country reported by firmware */
+	u8 last_alpha2[REG_ALPHA2_LEN];
 	bool regdom_set_by_user;
 	struct completion regd_update_completed;
 

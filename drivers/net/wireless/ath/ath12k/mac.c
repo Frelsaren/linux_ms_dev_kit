@@ -10286,6 +10286,7 @@ static bool ath12k_mac_vif_ap_active_any(struct ath12k_base *ab)
 void ath12k_mac_11d_scan_start(struct ath12k *ar, u32 vdev_id)
 {
 	struct wmi_11d_scan_start_arg arg;
+	bool country_known;
 	int ret;
 
 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
@@ -10301,6 +10302,18 @@ void ath12k_mac_11d_scan_start(struct ath12k *ar, u32 vdev_id)
 
 	if (ath12k_mac_vif_ap_active_any(ar->ab))
 		goto fin;
+
+	/* If the country is already known (e.g. restored on resume), skip
+	 * the 11d scan: it delays the first host scan by several seconds.
+	 */
+	country_known = ar->alpha2[0] && ar->alpha2[1] &&
+			!(ar->alpha2[0] == '0' && ar->alpha2[1] == '0');
+	if (country_known) {
+		ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
+			   "mac skip 11d scan for vdev %d, country %c%c known\n",
+			   vdev_id, ar->alpha2[0], ar->alpha2[1]);
+		goto fin;
+	}
 
 	arg.vdev_id = vdev_id;
 	arg.start_interval_msec = 0;

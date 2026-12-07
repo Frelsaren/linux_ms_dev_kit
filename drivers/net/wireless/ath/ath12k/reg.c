@@ -3,6 +3,7 @@
  * Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
+#include <linux/ctype.h>
 #include <linux/rtnetlink.h>
 #include "core.h"
 #include "debug.h"
@@ -947,6 +948,11 @@ int ath12k_reg_handle_chan_list(struct ath12k_base *ab,
 		 * taken care by kfree itself.
 		 */
 		ar = ab->pdevs[pdev_idx].ar;
+		/* Remember the last real country so it can be restored
+		 * after the firmware is power cycled on resume.
+		 */
+		if (isalpha(reg_info->alpha2[0]) && isalpha(reg_info->alpha2[1]))
+			memcpy(ar->last_alpha2, reg_info->alpha2, 2);
 		kfree(ab->new_regd[pdev_idx]);
 		ab->new_regd[pdev_idx] = regd;
 		queue_work(ab->workqueue, &ar->regd_update_work);
